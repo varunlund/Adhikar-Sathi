@@ -1,0 +1,121 @@
+{
+  "entities": {
+    "CitizenAccount": {
+      "title": "CitizenAccount",
+      "description": "Private citizen account record, preferred language, and saved eligibility profile.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning citizen."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Display name of the citizen."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Verified email address if signed in via Google or Email."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Verified phone number if signed in via Mobile OTP."
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["google", "email", "phone"],
+          "description": "Authentication provider used."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["en", "hi", "mr", "bn", "ta", "te", "gu", "kn", "pa", "ml"],
+          "description": "Selected portal language."
+        },
+        "profileState": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Domicile state or union territory."
+        },
+        "profileOccupation": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Primary occupation or citizen status."
+        },
+        "profileAge": {
+          "type": "integer",
+          "description": "Citizen age in years."
+        },
+        "profileIncome": {
+          "type": "number",
+          "description": "Annual family income in INR."
+        },
+        "profileCategory": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Social category (General, OBC, SC, ST, EWS)."
+        },
+        "profileGender": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Citizen gender."
+        },
+        "profileCourse": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Current course or discipline if applicable."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerUid", "authProvider", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "SavedScheme": {
+      "title": "SavedScheme",
+      "description": "Bookmarked government scheme saved by a verified citizen for later application or CSC slip printing.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning citizen."
+        },
+        "schemeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Canonical scheme identifier."
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when bookmarked."
+        }
+      },
+      "required": ["ownerUid", "schemeId", "savedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/CitizenAccount" },
+      "description": "Private citizen profile and saved eligibility inputs isolated per verified user ID."
+    },
+    "/users/{userId}/savedSchemes/{schemeId}": {
+      "schema": { "$ref": "#/entities/SavedScheme" },
+      "description": "Subcollection of schemes bookmarked by the owning citizen."
+    }
+  }
+}

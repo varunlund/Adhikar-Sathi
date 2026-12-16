@@ -1,0 +1,100 @@
+-- ==============================================================================
+-- ADHIKAAR SAATHI - PostgreSQL Initial Schemes Seed
+-- Run this in your Supabase SQL Editor after running 20261024_init.sql
+-- ==============================================================================
+
+INSERT INTO public.schemes (
+  id, name, hindi_name, ministry_or_dept, jurisdiction, state, category,
+  benefit_summary, benefit_amount, brief_description, detailed_description,
+  rules, required_documents, application_procedure, official_application_url,
+  source_url, last_verified_date, is_active, tags
+) VALUES
+(
+  'post-matric-sc-st-central',
+  'Post-Matric Scholarship for SC Students (Centrally Sponsored)',
+  'अनुसूचित जाति के छात्रों के लिए पोस्ट-मैट्रिक छात्रवृत्ति',
+  'Ministry of Social Justice and Empowerment, Government of India',
+  'Central (PAN India)',
+  NULL,
+  'Scholarship',
+  '100% tuition fee reimbursement + annual academic allowance up to ₹13,500/year directly via DBT.',
+  'Up to ₹13,500/year allowance + Course Tuition Fees',
+  'Financial assistance to Scheduled Caste students studying at post-matriculation stage.',
+  'Comprehensive financial assistance covering non-refundable mandatory fees and annual maintenance allowance.',
+  '{"minAge": 15, "maxAge": 35, "allowedCategories": ["SC"], "maxFamilyIncome": 250000, "studentRequired": true, "allowedStates": ["All India"]}'::jsonb,
+  ARRAY['Aadhaar Card', 'Caste Certificate', 'Income Certificate (<= ₹2.5L)', 'Academic mark sheets', 'Fee Receipt', 'Bank Passbook linked to Aadhaar'],
+  ARRAY['Register on National Scholarship Portal (NSP)', 'Generate OTR and fill profile', 'Select scheme under Ministry of Social Justice', 'Upload certificates', 'Institute Nodal Officer verifies', 'Disbursal via PFMS'],
+  'https://scholarships.gov.in',
+  'https://socialjustice.gov.in/schemes/30',
+  '2026-10-15',
+  true,
+  ARRAY['scholarship', 'sc', 'higher_education', 'engineering', 'medical', 'degree', 'dbt']
+),
+(
+  'pm-kisan-samman-nidhi',
+  'PM Kisan Samman Nidhi Yojana (PM-KISAN)',
+  'प्रधानमंत्री किसान सम्मान निधि योजना',
+  'Ministry of Agriculture and Farmers Welfare, Government of India',
+  'Central (PAN India)',
+  NULL,
+  'Agriculture',
+  'Direct financial assistance of ₹6,000 per year in 3 equal installments of ₹2,000 via DBT.',
+  '₹6,000 / year (Direct Bank Transfer)',
+  'Income support to all landholding farmer families across India.',
+  'Under the PM-KISAN scheme, ₹6,000 per year is transferred directly into bank accounts of eligible farmer families.',
+  '{"minAge": 18, "maxAge": 100, "allowedOccupations": ["farmer", "small_marginal_farmer"], "allowedStates": ["All India"]}'::jsonb,
+  ARRAY['Aadhaar Card', 'Land Ownership Record (Khata/Khatauni/7-12)', 'Active Bank Account seeded with Aadhaar', 'Mobile number'],
+  ARRAY['Open pmkisan.gov.in', 'Farmers Corner -> New Farmer Registration', 'Enter Aadhaar and land details', 'Complete biometric or OTP e-KYC', 'State revenue department verifies'],
+  'https://pmkisan.gov.in',
+  'https://pmkisan.gov.in/AboutScheme.aspx',
+  '2026-10-10',
+  true,
+  ARRAY['agriculture', 'farmer', 'kisan', 'income_support', 'dbt', 'pm_kisan']
+),
+(
+  'ayushman-bharat-pmjay',
+  'Ayushman Bharat Pradhan Mantri Jan Arogya Yojana (AB-PMJAY)',
+  'आयुष्मान भारत प्रधानमंत्री जन आरोग्य योजना',
+  'National Health Authority (NHA), Ministry of Health & Family Welfare',
+  'Central (PAN India)',
+  NULL,
+  'Healthcare',
+  'Cashless and paperless hospitalization cover up to ₹5,00,000 per family per year.',
+  '₹5,00,000 / family / year cashless hospital cover',
+  'World''s largest government-funded health assurance scheme covering poor families and all seniors 70+.',
+  'Provides cashless treatment across 27,000+ empaneled public and private hospitals across India.',
+  '{"minAge": 0, "maxAge": 120, "allowedStates": ["All India"]}'::jsonb,
+  ARRAY['Aadhaar Card', 'Ration Card / NFSA Food Security Card', 'Mobile number'],
+  ARRAY['Visit beneficiary.nha.gov.in or Ayushman App', 'Log in with mobile and OTP', 'Search by Aadhaar or Ration card', 'Complete e-KYC', 'Download personalized digital Ayushman Card'],
+  'https://beneficiary.nha.gov.in',
+  'https://pmjay.gov.in',
+  '2026-10-20',
+  true,
+  ARRAY['healthcare', 'health_insurance', 'cashless', 'hospital', 'senior_citizen', 'bpl']
+),
+(
+  'pm-vishwakarma-yojana',
+  'PM Vishwakarma Scheme',
+  'प्रधानमंत्री विश्वकर्मा योजना',
+  'Ministry of Micro, Small and Medium Enterprises (MSME)',
+  'Central (PAN India)',
+  NULL,
+  'Livelihood',
+  'Skill training (₹500/day stipend), ₹15,000 modern toolkit incentive, and collateral-free loan up to ₹3 Lakhs at 5%.',
+  '₹15,000 toolkit voucher + up to ₹3,00,000 loan at 5%',
+  'Comprehensive end-to-end support to traditional artisans and craftspeople across 18 trades.',
+  'Trades include Carpenter, Blacksmith, Goldsmith, Potter, Sculptor, Cobbler, Mason, Barber, Tailor, etc.',
+  '{"minAge": 18, "maxAge": 70, "allowedOccupations": ["artisan_craftsman", "self_employed", "daily_wage_worker"], "allowedStates": ["All India"]}'::jsonb,
+  ARRAY['Aadhaar Card', 'Bank Account details', 'Ration Card', 'Trade declaration proof'],
+  ARRAY['Visit nearest CSC or pmvishwakarma.gov.in', 'Biometric authentication', 'Three-tier verification (Gram Panchayat, District, National)', 'Attend 5-7 days training', 'Receive ₹15,000 toolkit voucher'],
+  'https://pmvishwakarma.gov.in',
+  'https://msme.gov.in/pm-vishwakarma',
+  '2026-10-18',
+  true,
+  ARRAY['artisan', 'craftsman', 'livelihood', 'toolkits', 'loan', 'msme', 'tailor', 'carpenter']
+)
+ON CONFLICT (id) DO UPDATE SET
+  name = EXCLUDED.name,
+  benefit_summary = EXCLUDED.benefit_summary,
+  rules = EXCLUDED.rules,
+  last_verified_date = EXCLUDED.last_verified_date;

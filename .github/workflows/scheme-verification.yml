@@ -1,0 +1,69 @@
+name: ADHIKAAR SAATHI — Automated Verification & Dataset Discovery
+
+on:
+  schedule:
+    # Daily: Check configured data sources & urgent availability updates at 02:00 UTC (07:30 IST)
+    - cron: '0 2 * * *'
+    # Weekly: Search data.gov.in & official portals for newly published datasets every Sunday at 03:00 UTC
+    - cron: '0 3 * * 0'
+    # Monthly: Re-evaluate dataset relevance, licensing & all registered sources on 1st of month at 04:00 UTC
+    - cron: '0 4 1 * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: 'Execution tier (daily = sync updates, weekly = new dataset discovery, monthly = deep audit)'
+        required: true
+        default: 'weekly'
+        type: choice
+        options:
+          - daily
+          - weekly
+          - monthly
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-discover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Automated Scheme Verification & Dataset Discovery Engine
+        env:
+          DATA_GOV_IN_API_KEY: ${{ secrets.DATA_GOV_IN_API_KEY }}
+          DATA_GOV_IN_RESOURCE_ID: ${{ secrets.DATA_GOV_IN_RESOURCE_ID }}
+          MYSCHEME_API_KEY: ${{ secrets.MYSCHEME_API_KEY }}
+          MYSCHEME_API_BASE_URL: ${{ secrets.MYSCHEME_API_BASE_URL }}
+          APISETU_CLIENT_ID: ${{ secrets.APISETU_CLIENT_ID }}
+          APISETU_API_KEY: ${{ secrets.APISETU_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          if [ "${{ github.event.schedule }}" = "0 4 1 * *" ] || [ "${{ inputs.tier }}" = "monthly" ]; then
+            npx tsx scripts/run-verification.ts --tier=monthly
+          elif [ "${{ github.event.schedule }}" = "0 3 * * 0" ] || [ "${{ inputs.tier }}" = "weekly" ]; then
+            npx tsx scripts/run-verification.ts --tier=weekly
+          else
+            npx tsx scripts/run-verification.ts --tier=daily
+          fi
+
+      - name: Upload Verification & Discovery Audit Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheme-verification-and-discovery-state
+          path: |
+            .data/verification-state.json
+            .data/discovery-state.json
+          if-no-files-found: ignore

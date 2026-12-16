@@ -1,0 +1,6 @@
+{
+  "name": "ADHIKAAR SAATHI",
+  "description": "Know Your Adhikaar. Discover What You Deserve. Discover Indian government schemes, scholarships, subsidies, and welfare benefits with voice, typed discovery, document parsing, and rule-based eligibility matching.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
