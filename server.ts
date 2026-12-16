@@ -10,6 +10,7 @@ import { getLocalizedScheme } from './src/i18n/schemes';
 import { classifyMessage, buildAssistantPrompt, generateSuggestedFollowUps } from './src/engine/schemeAssistant';
 import { verificationEngine } from './src/verification/verificationEngine';
 import { datasetDiscoveryEngine } from './src/discovery/datasetDiscoveryEngine';
+import { dataGovInConnector } from './src/connectors';
 import {
   checkAdminAuthRateLimit,
   claimInitialAdminPasscode,
@@ -77,13 +78,15 @@ function maskSensitiveIdentifiers(text: string): string {
 }
 
 // System status endpoint
+
 app.get('/api/status', (req, res) => {
   const hasGemini = Boolean(geminiApiKey);
-  const hasSupabase = Boolean(
-    process.env.SUPABASE_URL &&
-      process.env.SUPABASE_ANON_KEY &&
-      process.env.SUPABASE_URL !== 'https://your-project-id.supabase.co'
-  );
+ const hasSupabase = Boolean(
+  process.env.SUPABASE_URL &&
+  process.env.SUPABASE_ANON_KEY &&
+  process.env.SUPABASE_SERVICE_ROLE_KEY &&
+  process.env.SUPABASE_URL !== 'https://your-project-id.supabase.co'
+);
 
   res.json({
     geminiConfigured: hasGemini,
@@ -91,7 +94,8 @@ app.get('/api/status', (req, res) => {
     mode: hasSupabase ? 'connected' : 'demonstration',
     message: hasSupabase
       ? 'Supabase PostgreSQL & Auth fully connected.'
-      : 'Running in Demonstration Mode with local verification store & verified government scheme dataset.'
+      : 'Running in Demonstration Mode with local verification store & verified government scheme dataset.',
+    databaseSync: verificationEngine.getSupabaseSyncStatus()
   });
 });
 
@@ -991,10 +995,27 @@ app.post('/api/verification/schedule', requireAdmin, (req, res) => {
   res.json({ scheduleConfig: updated, dashboard: verificationEngine.getDashboardPayload() });
 });
 
+// Protected: Dedicated data.gov.in API connectivity test (does NOT import commodity test records into schemes)
+app.post('/api/connectors/datagov/test', requireAdmin, async (req, res) => {
+  try {
+    const { resourceId, limit } = req.body || {};
+    if (resourceId !== undefined && (typeof resourceId !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(resourceId))) {
+      return res.status(400).json({ error: 'Invalid resourceId format.' });
+    }
+    const safeLimit =
+      typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(25, Math.floor(limit))) : 5;
+    const result = await dataGovInConnector.testConnectivity(resourceId, safeLimit);
+    res.status(result.ok || result.status === 'awaiting_authorization' ? 200 : 502).json(result);
+  } catch (err: any) {
+    safeLogError('data.gov.in connectivity test error', err);
+    res.status(500).json({ error: 'data.gov.in connectivity test failed.' });
+  }
+});
+
 // Protected: Run modular connector sync or import permitted official CSV/XML/JSON dataset
 app.post('/api/connectors/sync', requireAdmin, async (req, res) => {
   try {
-    const { connectorId, rawPayload, format, resourceId } = req.body || {};
+    const { connectorId, rawPayload, format, resourceId, resourceIds, limit, offset, maxPages } = req.body || {};
     const allowedConnectors = new Set([
       'myscheme-api',
       'data-gov-in',
@@ -1011,15 +1032,38 @@ app.post('/api/connectors/sync', requireAdmin, async (req, res) => {
     if (rawPayload !== undefined && (typeof rawPayload !== 'string' || rawPayload.length > 512000)) {
       return res.status(400).json({ error: 'Dataset payload must be under 512KB.' });
     }
-    if (resourceId !== undefined && (typeof resourceId !== 'string' || !/^[a-zA-Z0-9_-]{4,80}$/.test(resourceId))) {
+    if (resourceId !== undefined && (typeof resourceId !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(resourceId))) {
       return res.status(400).json({ error: 'Invalid resourceId format.' });
     }
+    let cleanResourceIds: string[] | undefined;
+    if (resourceIds !== undefined) {
+      if (
+        !Array.isArray(resourceIds) ||
+        resourceIds.length > 10 ||
+        resourceIds.some((id) => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(id))
+      ) {
+        return res.status(400).json({ error: 'resourceIds must be an array of up to 10 valid Resource IDs.' });
+      }
+      cleanResourceIds = resourceIds;
+    }
+
+    const safeLimit =
+      typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.floor(limit))) : undefined;
+    const safeOffset =
+      typeof offset === 'number' && Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : undefined;
+    const safeMaxPages =
+      typeof maxPages === 'number' && Number.isFinite(maxPages) ? Math.max(1, Math.min(10, Math.floor(maxPages))) : undefined;
+
     const normalizedConnectorId =
       connectorId === 'official_dataset' ? 'official-dataset-feed' : connectorId;
     const result = await verificationEngine.syncWithConnector(normalizedConnectorId, {
       rawPayload,
       format,
-      resourceId
+      resourceId,
+      resourceIds: cleanResourceIds,
+      limit: safeLimit,
+      offset: safeOffset,
+      maxPages: safeMaxPages
     });
     res.json({
       ...result,
@@ -1123,6 +1167,9 @@ async function setupServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ADHIKAAR SAATHI server running on port ${PORT} (Mode: ${isProd ? 'production' : 'development'})`);
+    void verificationEngine
+      .syncFullRegistryToSupabase()
+      .catch((err) => safeLogError('Startup Supabase registry sync', err));
     if (process.env.DATA_GOV_IN_API_KEY) {
       void verificationEngine
         .syncWithConnector('data-gov-in')

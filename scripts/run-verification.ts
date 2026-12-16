@@ -34,6 +34,8 @@ async function main() {
       console.log(`OGD Sync: ${syncRes.fetchResult.status} — ${syncRes.fetchResult.message}`);
     }
   }
+
+  await verificationEngine.syncFullRegistryToSupabase();
 }
 
 main().catch((err) => {

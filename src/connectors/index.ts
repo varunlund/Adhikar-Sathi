@@ -3,7 +3,7 @@ import { MySchemeConnector } from './mySchemeConnector';
 import { DataGovInConnector } from './dataGovInConnector';
 import { ApiSetuConnector } from './apiSetuConnector';
 import { OfficialDatasetConnector } from './officialDatasetConnector';
-import { ConnectorFetchResult } from './types';
+import { ConnectorFetchOptions, ConnectorFetchResult } from './types';
 
 export const mySchemeConnector = new MySchemeConnector();
 export const dataGovInConnector = new DataGovInConnector();
@@ -23,7 +23,7 @@ export function getAllConnectorStatuses(): ConnectorSyncStatus[] {
 
 export async function invokeConnector(
   connectorId: string,
-  options?: { rawPayload?: string; format?: 'csv' | 'xml' | 'json'; resourceId?: string }
+  options?: ConnectorFetchOptions
 ): Promise<ConnectorFetchResult> {
   switch (connectorId) {
     case 'myscheme-api':
@@ -46,4 +46,11 @@ export async function invokeConnector(
 }
 
 export { matchAndDeduplicateCandidate } from './deduplicator';
-export { isAllowedOfficialGovernmentUrl, safeOfficialFetch } from './types';
+export {
+  isAllowedOfficialGovernmentUrl,
+  resolveSafeDataGovBaseUrl,
+  safeOfficialFetch,
+  sanitizeSecretText,
+  type ConnectorFetchOptions,
+  type ConnectorFetchResult
+} from './types';

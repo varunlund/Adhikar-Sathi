@@ -5,8 +5,11 @@ import { INITIAL_36_STATE_UT_COVERAGE } from '../data/stateSchemesAndCoverage';
 import {
   fetchOfficialWithRetry,
   isAllowedOfficialGovernmentUrl,
-  NormalizedSchemeCandidate
+  NormalizedSchemeCandidate,
+  resolveSafeDataGovBaseUrl,
+  sanitizeSecretText
 } from '../connectors/types';
+import { CONNECTIVITY_TEST_RESOURCE_ID } from '../connectors/dataGovInConnector';
 import {
   DatasetAccessStatus,
   DatasetClassification,
@@ -35,25 +38,28 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour metadata cache
  */
 const OGD_DISCOVERY_KEYWORDS = [
   'scheme',
-  'welfare',
+  'yojana',
   'scholarship',
-  'farmer',
+  'pension',
   'kisan',
+  'welfare',
+  'housing',
   'women',
   'health',
   'employment',
   'skill',
-  'housing',
-  'pension',
   'msme',
   'rural',
   'tribal',
   'minority',
-  'disability',
-  'senior citizen',
-  'nutrition',
-  'labour'
+  'disability'
 ];
+
+function pickFirstCatalogValue(val: unknown): string {
+  if (Array.isArray(val)) return val.length > 0 ? String(val[0] ?? '').trim() : '';
+  if (val === null || val === undefined) return '';
+  return String(val).trim();
+}
 
 interface CentralMinistryPortalTarget {
   id: string;
@@ -195,6 +201,12 @@ const STATISTICAL_TEXT_TERMS = [
   'total beneficiaries',
   'physical target',
   'financial achievement',
+  'rajya sabha',
+  'lok sabha',
+  'unstarred question',
+  'starred question',
+  'state/ut-wise',
+  'state-wise',
   'statistical',
   'census',
   'survey',
@@ -206,9 +218,22 @@ function scoreAndClassifyDataset(params: {
   title: string;
   description: string;
   fields?: string[];
+  resourceId?: string | null;
 }): { relevanceScore: number; classification: DatasetClassification; inferredCategory: string } {
   const combined = `${params.title} ${params.description}`.toLowerCase();
   const fieldsLower = (params.fields || []).map((f) => f.toLowerCase());
+
+  if (
+    params.resourceId === CONNECTIVITY_TEST_RESOURCE_ID ||
+    (fieldsLower.includes('commodity') &&
+      (fieldsLower.includes('modal_price') || fieldsLower.includes('market')))
+  ) {
+    return {
+      relevanceScore: 10,
+      classification: 'irrelevant',
+      inferredCategory: 'Commodity Market Prices (Excluded)'
+    };
+  }
 
   let welfareHits = 0;
   for (const term of SCHEME_CATALOG_TEXT_TERMS) {
@@ -227,7 +252,11 @@ function scoreAndClassifyDataset(params: {
   const looksLikeStatRows =
     fieldsLower.length > 0 &&
     !hasSchemeFields &&
-    fieldsLower.some((f) => /^(fy|year|20\d{2}|total|count|amount|expenditure|released|beneficiar)/i.test(f));
+    fieldsLower.some((f) =>
+      /^(fy|year|20\d{2}|total|count|amount|expenditure|released|beneficiar|enrol|sanction|disburs|sl_no|_sl__no_|state_ut|state\/ut|rs_|fund)/i.test(
+        f
+      )
+    );
 
   let classification: DatasetClassification = 'irrelevant';
   if (welfareHits === 0 && !hasSchemeFields) {
@@ -240,7 +269,7 @@ function scoreAndClassifyDataset(params: {
 
   let score = Math.min(100, welfareHits * 16 + (hasSchemeFields ? 35 : 0) - statHits * 10);
   if (classification === 'scheme_catalog') score = Math.max(score, 62);
-  if (classification === 'statistical_reference') score = Math.max(30, Math.min(score, 68));
+  if (classification === 'statistical_reference') score = Math.max(35, Math.min(score, 74));
   if (classification === 'irrelevant') score = Math.min(20, Math.max(0, score));
 
   let inferredCategory = 'Citizen Welfare';
@@ -462,135 +491,178 @@ class DatasetDiscoveryEngine {
   }
 
   /**
-   * Queries official data.gov.in OGD catalogue endpoints with pagination, backoff retries,
-   * and polite rate limiting. Stops gracefully if edge availability blocks all calls.
+   * Queries official data.gov.in OGDP v2.0.5 DMS Public Catalog API & api.data.gov.in/lists
+   * with neutral Accept headers (avoiding Akamai bot-UA 403s), parses OGDP array fields,
+   * and live-tests real REST Resource IDs using server DATA_GOV_IN_API_KEY.
    */
   private async discoverFromDataGovInCatalog(notes: string[]): Promise<DiscoveredDatasetRecord[]> {
     const discovered: DiscoveredDatasetRecord[] = [];
-    const seenResourceIds = new Set<string>();
+    const seenResourceIds = new Set<string>([CONNECTIVITY_TEST_RESOURCE_ID]);
     const nowIso = new Date().toISOString();
-    const hasApiKey = Boolean(process.env.DATA_GOV_IN_API_KEY);
+    const apiBaseUrl = resolveSafeDataGovBaseUrl(process.env.DATA_GOV_IN_API_BASE_URL);
+    const hasApiKey = Boolean(process.env.DATA_GOV_IN_API_KEY?.trim());
     let consecutiveCatalogFailures = 0;
 
-    // 1. Optional explicitly configured DATA_GOV_IN_RESOURCE_ID from env (without fabricating any ID)
-    const configuredResourceId = process.env.DATA_GOV_IN_RESOURCE_ID?.trim();
-    if (configuredResourceId && /^[a-zA-Z0-9_-]{8,80}$/.test(configuredResourceId)) {
-      seenResourceIds.add(configuredResourceId);
-      const tested = await this.testAndEvaluateOgdResource({
-        datasetId: `ogd-${configuredResourceId}`,
-        resourceId: configuredResourceId,
-        title: `Configured OGD Resource (${configuredResourceId})`,
+    interface CandidateMeta {
+      datasetId: string;
+      resourceId: string | null;
+      title: string;
+      description: string;
+      ministryOrDepartment: string;
+      formats: string[];
+      lastUpdatedDate: string | null;
+      updateFrequency: string | null;
+      licenseInfo: string;
+      sourceUrl: string;
+      preScore: number;
+    }
+
+    const candidateQueue: CandidateMeta[] = [];
+
+    // 1. Optional explicitly configured DATA_GOV_IN_RESOURCE_ID / DATA_GOV_IN_RESOURCE_IDS from env
+    const envResourceRaw = [
+      process.env.DATA_GOV_IN_RESOURCE_ID || '',
+      process.env.DATA_GOV_IN_RESOURCE_IDS || ''
+    ]
+      .join(',')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^[a-zA-Z0-9_-]{8,80}$/.test(s) && s !== CONNECTIVITY_TEST_RESOURCE_ID);
+
+    for (const configuredId of Array.from(new Set(envResourceRaw))) {
+      seenResourceIds.add(configuredId);
+      candidateQueue.push({
+        datasetId: `ogd-${configuredId}`,
+        resourceId: configuredId,
+        title: `Configured OGD Resource (${configuredId})`,
         description: 'Official resource ID configured in server environment for live OGD REST synchronization.',
         ministryOrDepartment: 'Open Government Data Platform (data.gov.in)',
-        formats: ['JSON', 'CSV'],
+        formats: ['REST_API', 'JSON'],
         lastUpdatedDate: null,
         updateFrequency: null,
         licenseInfo: 'Government Open Data License - India (GODL)',
-        sourceUrl: `https://data.gov.in/resource/${configuredResourceId}`
+        sourceUrl: `https://data.gov.in/resource/${configuredId}`,
+        preScore: 99
       });
-      discovered.push(tested);
     }
 
-    // 2. Paginated discovery across data.gov.in DMS Public Catalog API
+    // 2. Query official data.gov.in OGDP v2.0.5 DMS Public Catalog API across citizen welfare keywords
     for (const keyword of OGD_DISCOVERY_KEYWORDS) {
-      if (consecutiveCatalogFailures >= 2) {
+      if (consecutiveCatalogFailures >= 3) {
         notes.push(
-          `data.gov.in catalog endpoint temporarily unreachable/blocked (HTTP 503 / network timeout after ${consecutiveCatalogFailures} probes); registered diagnostic entry without fabricating Resource IDs.`
+          `data.gov.in DMS catalog endpoint unreachable after ${consecutiveCatalogFailures} probes; continuing with available sources.`
         );
         break;
       }
 
-      for (let offset = 0; offset <= 20; offset += 20) {
-        const catalogUrl = `https://www.data.gov.in/backend/dmspublic/v1/resources?format=json&limit=20&offset=${offset}&filters%5Btitle%5D=${encodeURIComponent(
-          keyword
-        )}`;
+      const catalogUrl = `https://www.data.gov.in/backend/dmspublic/v1/resources?format=json&limit=15&offset=0&filters%5Btitle%5D=${encodeURIComponent(
+        keyword
+      )}&filters%5Bis_api_available%5D=1`;
 
-        const res = await fetchOfficialWithRetry(
-          catalogUrl,
-          { headers: { Accept: 'application/json' } },
-          { timeoutMs: 3500, maxRetries: 1, retryDelayMs: 200 }
-        );
+      // Omit custom bot UA so www.data.gov.in Akamai CDN serves clean JSON
+      const res = await fetchOfficialWithRetry(
+        catalogUrl,
+        { headers: { Accept: 'application/json' } },
+        { timeoutMs: 5000, maxRetries: 1, retryDelayMs: 250, omitBotUserAgent: true }
+      );
 
-        if (!res.ok) {
-          consecutiveCatalogFailures++;
-          break;
-        }
+      if (!res.ok) {
+        consecutiveCatalogFailures++;
+        continue;
+      }
 
-        consecutiveCatalogFailures = 0;
+      consecutiveCatalogFailures = 0;
 
-        try {
-          const parsed = JSON.parse(res.text);
-          const rows: any[] = Array.isArray(parsed?.data?.rows)
-            ? parsed.data.rows
-            : Array.isArray(parsed?.records)
-              ? parsed.records
-              : Array.isArray(parsed?.data)
-                ? parsed.data
-                : [];
+      try {
+        const parsed = JSON.parse(res.text);
+        const rows: any[] = Array.isArray(parsed?.data?.rows)
+          ? parsed.data.rows
+          : Array.isArray(parsed?.records)
+            ? parsed.records
+            : Array.isArray(parsed?.data)
+              ? parsed.data
+              : [];
 
-          if (rows.length === 0) break;
+        for (const item of rows) {
+          const resourceId =
+            pickFirstCatalogValue(item.uuid) ||
+            pickFirstCatalogValue(item.index_name) ||
+            pickFirstCatalogValue(item.resource_id);
+          const title = pickFirstCatalogValue(item.title) || pickFirstCatalogValue(item.name);
+          if (!title || !resourceId) continue;
+          if (seenResourceIds.has(resourceId)) continue;
+          seenResourceIds.add(resourceId);
 
-          for (const item of rows) {
-            const resourceId = String(item.index_name || item.uuid || item.resource_id || '').trim();
-            const title = String(item.title || item.name || '').trim();
-            if (!title) continue;
+          const catalogTitle = pickFirstCatalogValue(item.catalog_title);
+          const noteText =
+            pickFirstCatalogValue(item.note) ||
+            pickFirstCatalogValue(item.desc) ||
+            pickFirstCatalogValue(item.description);
+          const description = [noteText, catalogTitle ? `Catalog: ${catalogTitle}` : '']
+            .filter(Boolean)
+            .join(' · ') || title;
 
-            const dedupKey = resourceId || title.toLowerCase();
-            if (seenResourceIds.has(dedupKey)) continue;
-            seenResourceIds.add(dedupKey);
+          const ministry =
+            pickFirstCatalogValue(item.ministry_department) ||
+            pickFirstCatalogValue(item.cdos_state_ministry) ||
+            pickFirstCatalogValue(item.org) ||
+            'Government of India (OGD)';
 
-            const description = String(item.desc || item.description || item.note || title).trim();
-            const ministry = String(
-              (Array.isArray(item.org) ? item.org.join(', ') : item.org) ||
-                item.ministry ||
-                item.department ||
-                'Government of India (OGD)'
-            );
-            const formats: string[] = [];
-            if (item.datafile_url || item.csv_url) formats.push('CSV');
-            if (item.external_ws || resourceId) formats.push('REST_API', 'JSON');
-            if (formats.length === 0) formats.push('JSON');
+          const fileFmt = pickFirstCatalogValue(item.file_format).toUpperCase();
+          const formats = new Set<string>(['REST_API', 'JSON']);
+          if (fileFmt.includes('CSV')) formats.add('CSV');
+          if (fileFmt.includes('XML')) formats.add('XML');
+          if (fileFmt.includes('XLS')) formats.add('XLSX');
 
-            const evaluated = await this.testAndEvaluateOgdResource({
-              datasetId: resourceId ? `ogd-${resourceId}` : `ogd-title-${discovered.length + 1}`,
-              resourceId: resourceId || null,
-              title,
-              description,
-              ministryOrDepartment: ministry,
-              formats,
-              lastUpdatedDate: item.changed ? new Date(Number(item.changed) * 1000 || item.changed).toISOString() : null,
-              updateFrequency: item.freq ? String(item.freq) : null,
-              licenseInfo: String(item.license || 'Government Open Data License - India (GODL)'),
-              sourceUrl: item.url
-                ? String(item.url).startsWith('http')
-                  ? String(item.url)
-                  : `https://www.data.gov.in${item.url}`
-                : resourceId
-                  ? `https://data.gov.in/resource/${resourceId}`
-                  : 'https://data.gov.in/'
-            });
-
-            if (evaluated.classification !== 'irrelevant') {
-              discovered.push(evaluated);
+          const changedRaw = pickFirstCatalogValue(item.changed);
+          let lastUpdatedDate: string | null = null;
+          if (changedRaw) {
+            const num = Number(changedRaw);
+            const parsedDate =
+              !Number.isNaN(num) && num > 1000000000 ? new Date(num * 1000) : new Date(changedRaw);
+            if (!Number.isNaN(parsedDate.getTime())) {
+              lastUpdatedDate = parsedDate.toISOString();
             }
           }
 
-          if (rows.length < 20) break;
-        } catch {
-          consecutiveCatalogFailures++;
-          break;
-        }
+          const freq = pickFirstCatalogValue(item.frequency) || pickFirstCatalogValue(item.freq) || null;
+          const nodeAlias = pickFirstCatalogValue(item.node_alias) || pickFirstCatalogValue(item.url);
+          const sourceUrl = nodeAlias
+            ? nodeAlias.startsWith('http')
+              ? nodeAlias
+              : `https://data.gov.in${nodeAlias.startsWith('/') ? '' : '/'}${nodeAlias}`
+            : `https://data.gov.in/resource/${resourceId}`;
 
-        await new Promise((r) => setTimeout(r, 150));
+          const scored = scoreAndClassifyDataset({ title, description, resourceId });
+          if (scored.classification === 'irrelevant') continue;
+
+          candidateQueue.push({
+            datasetId: `ogd-${resourceId}`,
+            resourceId,
+            title,
+            description,
+            ministryOrDepartment: ministry,
+            formats: Array.from(formats),
+            lastUpdatedDate,
+            updateFrequency: freq,
+            licenseInfo: 'Government Open Data License - India (GODL)',
+            sourceUrl,
+            preScore: scored.relevanceScore
+          });
+        }
+      } catch {
+        consecutiveCatalogFailures++;
       }
+
+      await new Promise((r) => setTimeout(r, 80));
     }
 
     // 3. Also query official api.data.gov.in/lists endpoint
-    const listsUrl = 'https://api.data.gov.in/lists?format=json&limit=25&offset=0';
+    const listsUrl = `${apiBaseUrl}/lists?format=json&limit=25&offset=0`;
     const listsRes = await fetchOfficialWithRetry(
       listsUrl,
       { headers: { Accept: 'application/json' } },
-      { timeoutMs: 3500, maxRetries: 0 }
+      { timeoutMs: 4500, maxRetries: 1, retryDelayMs: 300 }
     );
 
     if (listsRes.ok) {
@@ -603,77 +675,102 @@ class DatasetDiscoveryEngine {
             : [];
 
         for (const item of listItems) {
-          const resourceId = String(item.index_name || item.resource_id || item.uuid || '').trim();
-          const title = String(item.title || item.name || '').trim();
+          const resourceId =
+            pickFirstCatalogValue(item.index_name) ||
+            pickFirstCatalogValue(item.resource_id) ||
+            pickFirstCatalogValue(item.uuid);
+          const title = pickFirstCatalogValue(item.title) || pickFirstCatalogValue(item.name);
           if (!resourceId || !title || seenResourceIds.has(resourceId)) continue;
           seenResourceIds.add(resourceId);
 
-          const evaluated = await this.testAndEvaluateOgdResource({
+          const description = pickFirstCatalogValue(item.desc) || title;
+          const scored = scoreAndClassifyDataset({ title, description, resourceId });
+          if (scored.classification === 'irrelevant') continue;
+
+          candidateQueue.push({
             datasetId: `ogd-${resourceId}`,
             resourceId,
             title,
-            description: String(item.desc || title),
-            ministryOrDepartment: String(item.org || 'Government of India (OGD)'),
+            description,
+            ministryOrDepartment: pickFirstCatalogValue(item.org) || 'Government of India (OGD)',
             formats: ['REST_API', 'JSON'],
             lastUpdatedDate: null,
             updateFrequency: null,
             licenseInfo: 'Government Open Data License - India (GODL)',
-            sourceUrl: `https://data.gov.in/resource/${resourceId}`
+            sourceUrl: `https://data.gov.in/resource/${resourceId}`,
+            preScore: scored.relevanceScore
           });
-
-          if (evaluated.classification !== 'irrelevant') {
-            discovered.push(evaluated);
-          }
         }
       } catch {
-        // Non-JSON response handled cleanly below
+        // Ignore non-JSON lists edge shape
       }
-    } else if (consecutiveCatalogFailures > 0 || !listsRes.ok) {
-      // Register honest diagnostic entry for the OGD Catalog & API Platform itself so admins see live status
-      const exactReason = !hasApiKey
-        ? `DATA_GOV_IN_API_KEY is not configured in server environment; OGD catalog probe returned ${
-            listsRes.status === 0 ? listsRes.error || 'network timeout' : `HTTP ${listsRes.status}`
-          }.`
-        : `OGD catalog probe returned ${
-            listsRes.status === 0 ? listsRes.error || 'network timeout' : `HTTP ${listsRes.status}`
-          } from this server region.`;
+    }
 
-      discovered.push({
-        datasetId: 'ogd-platform-catalog-index',
-        resourceId: configuredResourceId || null,
-        datasetName: 'data.gov.in Open Government Data (OGD) Catalogue Index',
-        description:
-          'Automated catalog search across data.gov.in REST API lists and DMS public resources under GODL.',
-        ministryOrDepartment: 'National Informatics Centre (NIC) / MeitY',
-        governmentLevel: 'Central',
-        stateOrUt: 'All India',
-        category: 'Cross-Sector Open Data Catalogue',
-        sourcePortal: 'data.gov.in',
-        sourceUrl: 'https://data.gov.in/apis',
-        apiEndpoint: 'https://api.data.gov.in/lists',
-        availableFormats: ['REST_API', 'JSON', 'CSV', 'XML'],
-        lastUpdatedDate: null,
-        updateFrequency: 'Daily / Publisher-driven',
-        accessType: hasApiKey ? 'authenticated_api' : 'public_api',
-        licenseInfo: 'Government Open Data License - India (GODL)',
-        apiAvailable: true,
-        requiresAuthentication: true,
-        accessStatus: !hasApiKey
-          ? 'requires_authentication'
-          : listsRes.status === 0
-            ? 'endpoint_unreachable'
-            : 'http_error',
-        classification: 'official_portal',
-        relevanceScore: 95,
-        integrationStatus: !hasApiKey ? 'awaiting_auth' : 'failed',
-        failureReason: exactReason,
-        recordsSampled: 0,
-        recordsImported: 0,
-        isNewlyDiscovered: !this.store.datasets['ogd-platform-catalog-index'],
-        discoveredAt: this.store.datasets['ogd-platform-catalog-index']?.discoveredAt || nowIso,
-        lastCheckedDate: nowIso,
-        lastSuccessfulSyncDate: this.store.datasets['ogd-platform-catalog-index']?.lastSuccessfulSyncDate || null
-      });
+    // 4. Rank candidate resources by welfare relevance and live-test top resources against api.data.gov.in
+    const prioritizedQueue = candidateQueue
+      .sort((a, b) => b.preScore - a.preScore)
+      .slice(0, 18);
+
+    const testBatchSize = 3;
+    for (let i = 0; i < prioritizedQueue.length; i += testBatchSize) {
+      const batch = prioritizedQueue.slice(i, i + testBatchSize);
+      const testedBatch = await Promise.all(batch.map((meta) => this.testAndEvaluateOgdResource(meta)));
+      for (const evaluated of testedBatch) {
+        if (evaluated.classification !== 'irrelevant') {
+          discovered.push(evaluated);
+        }
+      }
+    }
+
+    // Register / refresh the OGD Platform Catalog Index status record accurately
+    const catalogReachable = consecutiveCatalogFailures === 0 || listsRes.ok || discovered.length > 0;
+    discovered.push({
+      datasetId: 'ogd-platform-catalog-index',
+      resourceId: null,
+      datasetName: 'data.gov.in Open Government Data (OGD) Catalogue Index',
+      description:
+        'Live automated catalog discovery via www.data.gov.in/backend/dmspublic/v1/resources and api.data.gov.in/lists under GODL.',
+      ministryOrDepartment: 'National Informatics Centre (NIC) / MeitY',
+      governmentLevel: 'Central',
+      stateOrUt: 'All India',
+      category: 'Cross-Sector Open Data Catalogue',
+      sourcePortal: 'data.gov.in',
+      sourceUrl: 'https://data.gov.in/apis',
+      apiEndpoint: `${apiBaseUrl}/lists`,
+      availableFormats: ['REST_API', 'JSON', 'CSV', 'XML'],
+      lastUpdatedDate: catalogReachable ? nowIso : null,
+      updateFrequency: 'Daily / Publisher-driven',
+      accessType: hasApiKey ? 'authenticated_api' : 'public_api',
+      licenseInfo: 'Government Open Data License - India (GODL)',
+      apiAvailable: true,
+      requiresAuthentication: true,
+      accessStatus: !hasApiKey
+        ? 'requires_authentication'
+        : catalogReachable
+          ? 'accessible'
+          : 'endpoint_unreachable',
+      classification: 'official_portal',
+      relevanceScore: 95,
+      integrationStatus: !hasApiKey ? 'awaiting_auth' : catalogReachable ? 'integrated' : 'failed',
+      failureReason: !hasApiKey
+        ? 'DATA_GOV_IN_API_KEY is not configured in server environment.'
+        : catalogReachable
+          ? null
+          : 'OGD catalog endpoints were temporarily unreachable during probe.',
+      recordsSampled: discovered.length,
+      recordsImported: discovered.reduce((acc, d) => acc + d.recordsImported, 0),
+      isNewlyDiscovered: !this.store.datasets['ogd-platform-catalog-index'],
+      discoveredAt: this.store.datasets['ogd-platform-catalog-index']?.discoveredAt || nowIso,
+      lastCheckedDate: nowIso,
+      lastSuccessfulSyncDate: catalogReachable
+        ? nowIso
+        : this.store.datasets['ogd-platform-catalog-index']?.lastSuccessfulSyncDate || null
+    });
+
+    if (discovered.length > 1) {
+      notes.push(
+        `Discovered and live-tested ${discovered.length - 1} welfare-related data.gov.in API resources via ${apiBaseUrl}.`
+      );
     }
 
     return discovered;
@@ -698,7 +795,8 @@ class DatasetDiscoveryEngine {
     const existing = this.store.datasets[meta.datasetId];
     const jurisdiction = detectJurisdictionFromMetadata(`${meta.title} ${meta.ministryOrDepartment}`);
     const apiKey = process.env.DATA_GOV_IN_API_KEY?.trim() || '';
-    const apiEndpoint = meta.resourceId ? `https://api.data.gov.in/resource/${meta.resourceId}` : null;
+    const apiBaseUrl = resolveSafeDataGovBaseUrl(process.env.DATA_GOV_IN_API_BASE_URL);
+    const apiEndpoint = meta.resourceId ? `${apiBaseUrl}/resource/${meta.resourceId}` : null;
 
     let accessStatus: DatasetAccessStatus = 'format_unusable';
     let failureReason: string | null = null;
@@ -714,11 +812,11 @@ class DatasetDiscoveryEngine {
       accessStatus = 'requires_authentication';
       failureReason = 'Requires free DATA_GOV_IN_API_KEY from data.gov.in to query api.data.gov.in/resource.';
     } else {
-      const testUrl = `${apiEndpoint}?api-key=${encodeURIComponent(apiKey)}&format=json&limit=5`;
+      const testUrl = `${apiEndpoint}?api-key=${encodeURIComponent(apiKey)}&format=json&limit=5&offset=0`;
       const res = await fetchOfficialWithRetry(
         testUrl,
         { headers: { Accept: 'application/json' } },
-        { timeoutMs: 6000, maxRetries: 1, retryDelayMs: 350 }
+        { timeoutMs: 9000, maxRetries: 2, retryDelayMs: 500, exponential: true }
       );
 
       if (!res.ok) {
@@ -732,19 +830,30 @@ class DatasetDiscoveryEngine {
                 : 'http_error';
         failureReason =
           res.status === 0
-            ? res.error || 'Endpoint connection failed or timed out.'
+            ? sanitizeSecretText(res.error || 'Endpoint connection failed or timed out.', apiKey)
             : `data.gov.in API returned HTTP ${res.status}.`;
       } else {
         try {
           const json = JSON.parse(res.text);
-          rows = Array.isArray(json?.records) ? json.records : [];
-          if (rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null) {
-            sampleFields = Object.keys(rows[0]);
-          } else if (Array.isArray(json?.field)) {
-            sampleFields = json.field.map((f: any) => String(f.id || f.name || ''));
+          const apiErrMsg = String(json?.message || json?.error || '');
+          if (json?.status === 'error' || /invalid\s*api\s*key|unauthor/i.test(apiErrMsg)) {
+            accessStatus = /key|auth|unauthor/i.test(apiErrMsg) ? 'requires_authentication' : 'http_error';
+            failureReason = sanitizeSecretText(apiErrMsg || 'data.gov.in returned error envelope.', apiKey);
+          } else {
+            rows = Array.isArray(json?.records) ? json.records : [];
+            if (rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null) {
+              sampleFields = Object.keys(rows[0]);
+            } else if (Array.isArray(json?.field)) {
+              sampleFields = json.field.map((f: any) => String(f.id || f.name || ''));
+            }
+            if (rows.length === 0) {
+              accessStatus = 'format_unusable';
+              failureReason = 'Resource returned 0 sample records; waiting for publisher records.';
+            } else {
+              accessStatus = 'accessible';
+              lastSuccessfulSyncDate = nowIso;
+            }
           }
-          accessStatus = 'accessible';
-          lastSuccessfulSyncDate = nowIso;
         } catch {
           accessStatus = 'format_unusable';
           failureReason = 'Endpoint returned non-JSON or malformed payload.';
@@ -755,18 +864,19 @@ class DatasetDiscoveryEngine {
     const { relevanceScore, classification, inferredCategory } = scoreAndClassifyDataset({
       title: meta.title,
       description: meta.description,
-      fields: sampleFields
+      fields: sampleFields,
+      resourceId: meta.resourceId
     });
 
     let integrationStatus: DatasetIntegrationStatus = 'pending_approval';
     if (existing?.integrationStatus === 'rejected') {
       integrationStatus = 'rejected';
-    } else if (classification === 'statistical_reference') {
-      integrationStatus = 'statistical_reference_only';
     } else if (accessStatus === 'requires_authentication') {
       integrationStatus = 'awaiting_auth';
     } else if (accessStatus !== 'accessible') {
       integrationStatus = 'failed';
+    } else if (classification === 'statistical_reference') {
+      integrationStatus = 'statistical_reference_only';
     } else if (classification === 'scheme_catalog' && relevanceScore >= 60) {
       // Safe auto-integration of validated scheme-catalog dataset (never statistical data!)
       const candidates = mapRowsToSchemeCandidates({
@@ -784,9 +894,9 @@ class DatasetDiscoveryEngine {
         recordsImported += ingestRes.newSchemesQueued + ingestRes.mergedReferences;
         integrationStatus = 'integrated';
       } else {
-        integrationStatus = 'pending_approval';
+        integrationStatus = 'statistical_reference_only';
         failureReason =
-          'Endpoint accessible, but rows lacked scheme title/portal columns required for automated scheme ingestion.';
+          'Resource is live and accessible, but rows contain statistical/program summary columns rather than individual citizen eligibility schemas.';
       }
     }
 
@@ -1071,6 +1181,9 @@ class DatasetDiscoveryEngine {
 
       const allFound = [...ogdRecords, ...portalRecords];
       let newlyDiscoveredCount = 0;
+
+      // Ensure connectivity-test commodity resource is never persisted as a welfare dataset
+      delete this.store.datasets[`ogd-${CONNECTIVITY_TEST_RESOURCE_ID}`];
 
       for (const rec of allFound) {
         if (rec.isNewlyDiscovered) newlyDiscoveredCount++;

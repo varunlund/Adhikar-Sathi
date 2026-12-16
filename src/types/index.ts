@@ -212,6 +212,7 @@ export interface GovernmentScheme {
   officialInformationUrl?: string | null;
   officialSourceName?: string | null;
   sourceUrl: string;
+  sourceResourceId?: string | null;
   dataLicense?: string | null;
   lastVerifiedDate: string;
   lastSourceCheckedDate?: string | null;

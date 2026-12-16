@@ -5,6 +5,7 @@ import { createClient } from '@supabase/supabase-js';
 import { OFFICIAL_GOVERNMENT_SCHEMES } from '../data/schemesData';
 import { INITIAL_36_STATE_UT_COVERAGE } from '../data/stateSchemesAndCoverage';
 import {
+  ConnectorFetchOptions,
   getAllConnectorStatuses,
   invokeConnector,
   matchAndDeduplicateCandidate,
@@ -198,20 +199,252 @@ class SchemeVerificationEngine {
     const supabase = this.getSupabaseAdmin();
     if (!supabase) return;
     try {
-      await supabase.from('verification_runs').insert({
-        schedule_tier: runSummary.scheduleTier,
-        status: 'completed',
-        started_at: runSummary.startedAt,
-        completed_at: runSummary.completedAt,
-        total_checked: runSummary.totalChecked,
-        verified_count: runSummary.verifiedCount,
-        update_detected_count: runSummary.updateDetectedCount,
-        failed_count: runSummary.failedCount,
-        stale_count: runSummary.staleCount,
-        discontinued_count: runSummary.discontinuedCount
-      });
+      await supabase.from('verification_runs').upsert(
+        {
+          run_id: runSummary.runId,
+          schedule_tier: runSummary.scheduleTier,
+          started_at: runSummary.startedAt,
+          completed_at: runSummary.completedAt,
+          total_checked: runSummary.totalChecked,
+          verified_count: runSummary.verifiedCount,
+          update_detected_count: runSummary.updateDetectedCount,
+          pending_review_count: runSummary.pendingReviewCount,
+          failed_count: runSummary.failedCount,
+          temporarily_unavailable_count: runSummary.temporarilyUnavailableCount,
+          stale_count: runSummary.staleCount,
+          discontinued_count: runSummary.discontinuedCount
+        },
+        { onConflict: 'run_id' }
+      );
     } catch (err) {
       console.warn('Optional Supabase verification_runs sync skipped:', (err as Error)?.message);
+    }
+  }
+
+  private lastSupabaseSync: {
+    syncedAt: string | null;
+    tablesSynced: string[];
+    warnings: string[];
+  } = { syncedAt: null, tablesSynced: [], warnings: [] };
+
+  public getSupabaseSyncStatus() {
+    return this.lastSupabaseSync;
+  }
+
+  public async syncFullRegistryToSupabase(targetSchemeIds?: string[]) {
+    const supabase = this.getSupabaseAdmin();
+    if (!supabase) {
+      this.lastSupabaseSync = {
+        syncedAt: null,
+        tablesSynced: [],
+        warnings: ['Supabase service role key not configured; using local verification store.']
+      };
+      return this.lastSupabaseSync;
+    }
+
+    const tablesSynced: string[] = [];
+    const warnings: string[] = [];
+
+    try {
+      const connectors = getAllConnectorStatuses();
+      const srcRes = await supabase.from('scheme_sources').upsert(
+        connectors.map((c) => ({
+          id: c.id,
+          source_name: c.name,
+          portal_url: c.sourcePortal,
+          docs_url: c.docsUrl,
+          connector_type: c.supportedFormats[0] || 'REST_API',
+          requires_authorization: c.requiresApproval,
+          is_authorized: c.isConfigured,
+          data_license: c.licenseAndTermsNote,
+          terms_notes: c.licenseAndTermsNote,
+          rate_limit_policy: c.rateLimitPolicy,
+          last_sync_at: c.lastSyncAt,
+          last_sync_status: c.lastSyncStatus,
+          last_error: c.lastError || null,
+          updated_at: new Date().toISOString()
+        })),
+        { onConflict: 'id' }
+      );
+      if (srcRes.error) warnings.push(`scheme_sources: ${srcRes.error.message}`);
+      else tablesSynced.push('scheme_sources');
+
+      const coverageRows = this.getCoverageByState();
+      const covRes = await supabase.from('state_ut_coverage').upsert(
+        coverageRows.map((cov) => ({
+          code: cov.code,
+          name: cov.name,
+          jurisdiction_type: cov.type,
+          official_portal_url: cov.officialPortalUrl,
+          authorized_source_name: cov.authorizedSourceName,
+          source_check_status: cov.sourceCheckStatus,
+          is_complete_coverage: cov.isCompleteCoverage,
+          scheme_count: cov.schemeCount,
+          last_checked_at: cov.lastCheckedAt,
+          notes: cov.notes,
+          updated_at: new Date().toISOString()
+        })),
+        { onConflict: 'code' }
+      );
+      if (covRes.error) warnings.push(`state_ut_coverage: ${covRes.error.message}`);
+      else tablesSynced.push('state_ut_coverage');
+
+      const allSchemes = this.getAllSchemes();
+      const targetSet = targetSchemeIds ? new Set(targetSchemeIds) : null;
+      const schemesToSync = targetSet ? allSchemes.filter((s) => targetSet.has(s.id)) : allSchemes;
+
+      if (schemesToSync.length > 0) {
+        const buildSchemeRows = (includeResourceId: boolean) =>
+          schemesToSync.map((s) => {
+            const st = this.store.states[s.id];
+            const row: Record<string, unknown> = {
+              id: s.id,
+              scheme_name: s.name,
+              alternative_names: s.alternativeNames || [],
+              hindi_name: s.hindiName || null,
+              scheme_description: s.detailedDescription || s.briefDescription,
+              simplified_description: s.simplifiedDescription || s.briefDescription,
+              government_level: s.governmentLevel || (s.jurisdiction === 'Union Territory' ? 'UT' : s.jurisdiction === 'State' ? 'State' : 'Central'),
+              applicable_state_ut: s.applicableStateUt || s.state || 'All India',
+              district_applicability: s.districtApplicability || null,
+              ministry: s.ministryOrDept,
+              department: s.department || null,
+              scheme_category: s.category,
+              target_beneficiaries: s.targetBeneficiaries || null,
+              gender_applicability: s.rules.allowedGenders || null,
+              age_min: s.rules.minAge ?? null,
+              age_max: s.rules.maxAge ?? null,
+              income_eligibility_inr: s.rules.maxFamilyIncome ?? null,
+              educational_qualifications: s.rules.allowedEducationLevels || null,
+              occupation_requirements: s.rules.allowedOccupations || null,
+              caste_category_eligibility: s.rules.allowedCategories || null,
+              benefits_offered: s.benefitSummary || s.name,
+              financial_assistance_amount: s.benefitAmount || null,
+              application_procedure: s.applicationProcedure || [],
+              required_documents: s.requiredDocuments || [],
+              application_opening_date: s.applicationOpeningDate || null,
+              application_closing_date: s.applicationClosingDate || null,
+              official_application_url: s.officialApplicationUrl,
+              official_information_url: s.officialInformationUrl || s.sourceUrl,
+              official_source_name: s.officialSourceName || s.ministryOrDept,
+              source_url: s.sourceUrl,
+              data_license: s.dataLicense || null,
+              rules: s.rules || {},
+              tags: s.tags || [],
+              last_source_checked_date: st?.lastSourceCheckedDate || null,
+              last_content_verification_date: st?.lastContentVerificationDate || null,
+              last_successful_sync_date: st?.lastSuccessfulSyncDate || null,
+              verification_status: st?.verificationStatus || s.verificationStatus || 'Verified',
+              scheme_operational_status: st?.operationalStatus || s.schemeOperationalStatus || 'Active',
+              data_version: st?.dataVersion || s.dataVersion || 1,
+              content_hash: st?.contentHash || computeStructuredSchemeHash(s),
+              change_history: s.changeHistory || [],
+              is_active: s.isActive,
+              updated_at: new Date().toISOString()
+            };
+            if (includeResourceId) {
+              row.source_resource_id = s.sourceResourceId || null;
+            }
+            return row;
+          });
+
+        let upsertRes = await supabase
+          .from('schemes')
+          .upsert(buildSchemeRows(true), { onConflict: 'id' });
+
+        if (upsertRes.error && /source_resource_id/i.test(upsertRes.error.message || '')) {
+          upsertRes = await supabase.from('schemes').upsert(buildSchemeRows(false), { onConflict: 'id' });
+        }
+        if (upsertRes.error) warnings.push(`schemes: ${upsertRes.error.message}`);
+        else tablesSynced.push('schemes');
+
+        const refRows: Array<Record<string, unknown>> = [];
+        for (const s of schemesToSync) {
+          for (const ref of s.otherOfficialReferences || []) {
+            refRows.push({
+              scheme_id: s.id,
+              source_id: ref.sourceName.includes('data.gov.in')
+                ? 'data-gov-in'
+                : ref.sourceName.includes('myScheme')
+                  ? 'myscheme-api'
+                  : ref.sourceName.includes('API Setu')
+                    ? 'api-setu'
+                    : null,
+              source_name: ref.sourceName,
+              source_url: ref.sourceUrl,
+              external_source_id: ref.externalSourceId || null,
+              last_checked_at: ref.lastCheckedAt || new Date().toISOString()
+            });
+          }
+        }
+        if (refRows.length > 0) {
+          const refRes = await supabase
+            .from('scheme_source_references')
+            .upsert(refRows, { onConflict: 'scheme_id,source_url' });
+          if (refRes.error) warnings.push(`scheme_source_references: ${refRes.error.message}`);
+          else tablesSynced.push('scheme_source_references');
+        }
+      }
+    } catch (err) {
+      warnings.push((err as Error)?.message || 'Supabase registry sync skipped');
+    }
+
+    this.lastSupabaseSync = {
+      syncedAt: new Date().toISOString(),
+      tablesSynced,
+      warnings
+    };
+    if (warnings.length > 0) {
+      console.warn('Supabase sync notice:', warnings.join(' | '));
+    }
+    return this.lastSupabaseSync;
+  }
+
+  private async syncPendingChangeToSupabase(change: PendingSchemeChange) {
+    const supabase = this.getSupabaseAdmin();
+    if (!supabase) return;
+    try {
+      await supabase.from('scheme_pending_changes').insert({
+        scheme_id: change.schemeId,
+        source_name: change.sourceName,
+        source_url: change.sourceUrl,
+        detected_at: change.detectedAt,
+        previous_hash: change.previousHash,
+        new_hash: change.newHash,
+        changed_fields: change.changedFields,
+        previous_values: change.previousValues,
+        proposed_values: change.proposedValues,
+        reason: change.reason,
+        review_status: change.status,
+        reviewed_by: change.reviewedBy || null,
+        reviewed_at: change.reviewedAt || null,
+        review_notes: change.reviewNotes || null
+      });
+    } catch (err) {
+      console.warn('Optional Supabase scheme_pending_changes sync skipped:', (err as Error)?.message);
+    }
+  }
+
+  private async syncHistoryToSupabase(
+    scheme: GovernmentScheme,
+    version: number,
+    summary: string,
+    sourceUrl: string,
+    reviewedBy: string
+  ) {
+    const supabase = this.getSupabaseAdmin();
+    if (!supabase) return;
+    try {
+      await supabase.from('scheme_change_history').insert({
+        scheme_id: scheme.id,
+        data_version: version,
+        snapshot: scheme,
+        change_summary: summary,
+        source_url: sourceUrl,
+        recorded_by: reviewedBy
+      });
+    } catch (err) {
+      console.warn('Optional Supabase scheme_change_history sync skipped:', (err as Error)?.message);
     }
   }
 
@@ -583,6 +816,7 @@ class SchemeVerificationEngine {
       this.store.recentRuns = [summary, ...this.store.recentRuns].slice(0, 25);
       this.persistStore();
       void this.syncRunToSupabase(summary);
+      void this.syncFullRegistryToSupabase(targetSchemes.map((s) => s.id));
       return summary;
     } finally {
       this.isRunning = false;
@@ -595,13 +829,17 @@ class SchemeVerificationEngine {
    */
   public async syncWithConnector(
     connectorId: string,
-    options?: { rawPayload?: string; format?: 'csv' | 'xml' | 'json'; resourceId?: string }
+    options?: ConnectorFetchOptions
   ) {
     const fetchResult = await invokeConnector(connectorId, options);
     const { mergedReferences, newPendingUpdates, newSchemesQueued } =
       fetchResult.status === 'success' && fetchResult.candidates.length > 0
         ? this.ingestExternalCandidates(fetchResult.candidates)
         : { mergedReferences: 0, newPendingUpdates: 0, newSchemesQueued: 0 };
+
+    if (fetchResult.status === 'success' && fetchResult.candidates.length === 0) {
+      void this.syncFullRegistryToSupabase([]);
+    }
 
     return {
       fetchResult,
@@ -629,9 +867,11 @@ class SchemeVerificationEngine {
       return { mergedReferences, newPendingUpdates, newSchemesQueued };
     }
 
+    const touchedSchemeIds = new Set<string>();
     for (const candidate of candidates) {
       const dedup = matchAndDeduplicateCandidate(candidate, this.store.schemes);
       if (dedup.matchedExistingScheme) {
+        touchedSchemeIds.add(dedup.matchedExistingScheme.id);
         if (dedup.mergedReferenceAdded) mergedReferences++;
         if (dedup.proposedUpdate) {
           const st = this.store.states[dedup.matchedExistingScheme.id];
@@ -641,12 +881,14 @@ class SchemeVerificationEngine {
             .update(JSON.stringify(dedup.proposedUpdate.proposedValues))
             .digest('hex');
 
-          this.store.pendingChanges.unshift({
+          const pendingItem: PendingSchemeChange = {
             ...dedup.proposedUpdate,
             id: `chg-${dedup.matchedExistingScheme.id}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
             previousHash: prevHash,
             newHash
-          });
+          };
+          this.store.pendingChanges.unshift(pendingItem);
+          void this.syncPendingChangeToSupabase(pendingItem);
 
           if (st) {
             st.verificationStatus = 'Update Detected';
@@ -656,6 +898,7 @@ class SchemeVerificationEngine {
       } else if (dedup.isNewCandidate) {
         // Stage newly imported dataset scheme into pending review without exposing unverified eligibility assumptions
         const newId = candidate.scheme.id;
+        touchedSchemeIds.add(newId);
         const fullNewScheme: GovernmentScheme = {
           id: newId,
           name: candidate.scheme.name,
@@ -683,6 +926,7 @@ class SchemeVerificationEngine {
           officialInformationUrl: candidate.sourceUrl,
           officialSourceName: candidate.sourceName,
           sourceUrl: candidate.sourceUrl,
+          sourceResourceId: candidate.scheme.sourceResourceId ?? null,
           dataLicense: candidate.dataLicense,
           lastVerifiedDate: new Date().toISOString().slice(0, 10),
           lastSourceCheckedDate: new Date().toISOString(),
@@ -711,6 +955,9 @@ class SchemeVerificationEngine {
     }
 
     this.persistStore();
+    if (touchedSchemeIds.size > 0) {
+      void this.syncFullRegistryToSupabase(Array.from(touchedSchemeIds));
+    }
     return { mergedReferences, newPendingUpdates, newSchemesQueued };
   }
 
@@ -783,6 +1030,16 @@ class SchemeVerificationEngine {
       change.reviewedAt = nowIso;
       change.reviewNotes = params.notes || null;
       this.persistStore();
+      void this.syncFullRegistryToSupabase([updatedScheme.id]);
+      void this.syncHistoryToSupabase(
+        updatedScheme,
+        nextVersion,
+        params.decision === 'mark_discontinued'
+          ? 'Marked Discontinued via admin review'
+          : `Approved update (${change.changedFields.join(', ')})`,
+        change.sourceUrl,
+        params.reviewedBy
+      );
 
       return {
         ok: true,
