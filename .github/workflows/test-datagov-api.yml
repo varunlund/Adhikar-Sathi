@@ -22,20 +22,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Bun (native TypeScript runner, no lock-file cache needed)
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: '20'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
+          bun-version: latest
 
       - name: Test data.gov.in API with exponential backoff & validate real response
         env:
           DATA_GOV_IN_API_KEY: ${{ secrets.DATA_GOV_IN_API_KEY }}
           DATA_GOV_IN_RESOURCE_ID: ${{ inputs.resource_id || secrets.DATA_GOV_IN_RESOURCE_ID || '9ef84268-d588-465a-a308-a864a43d0070' }}
-        run: npx tsx scripts/test-datagov-api.ts
+        run: bun run scripts/test-datagov-api.ts
 
       - name: Upload sanitized connectivity report
         if: always()
